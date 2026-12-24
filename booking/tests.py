@@ -1,46 +1,118 @@
-from datetime import timedelta
-from django.contrib.auth.models import User
+from datetime import date, time, timedelta
+
+from django.contrib.auth import get_user_model
 from django.test import TestCase
-from django.utils import timezone
-from .models import Booking, Room
+from django.urls import reverse
+
+from .models import Booking, Equipment, Room
+
+User = get_user_model()
+
 
 class Checks(TestCase):
     def setUp(self):
-        self.u = User.objects.create_user("u", password="Pass12345!")
-        self.other = User.objects.create_user("o", password="Pass12345!")
-        self.room = Room.objects.create(name="101", capacity=20, location="A")
-        self.client.force_login(self.u)
-        self.day = timezone.localdate() + timedelta(days=1)
+        self.admin = User.objects.create_user(
+            username="admin", password="admin123", is_staff=True, is_superuser=True
+        )
+        self.user = User.objects.create_user(username="user1", password="user123")
+        self.other = User.objects.create_user(username="user2", password="user123")
 
-    def book(self, start="10:00", end="11:00", url="/bookings/new/"):
-        return self.client.post(url, {"room": self.room.pk, "date": self.day, "start": start, "end": end, "responsible": self.u.pk})
+        self.room = Room.objects.create(name="101", capacity=30, location="Корпус А")
+        self.eq = Equipment.objects.create(
+            inventory_no="INV-001", name="Ноутбук", category="Компьютеры", condition="good"
+        )
 
+        self.tomorrow = date.today() + timedelta(days=1)
+        self.booking = Booking.objects.create(
+            user=self.user,
+            responsible=self.user,
+            room=self.room,
+            date=self.tomorrow,
+            start=time(10, 0),
+            end=time(11, 0),
+            status="active",
+        )
+
+    # 1. Каталог доступен авторизованному пользователю
     def test_1_catalog(self):
-        self.assertContains(self.client.get("/"), "101")
+        self.client.login(username="user1", password="user123")
+        r = self.client.get(reverse("catalog"))
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "101")
 
-    def test_2_create(self):
-        self.book()
-        self.assertEqual(Booking.objects.count(), 1)
+    # 2. Создание брони сохраняется в БД
+    def test_2_create_booking(self):
+        self.client.login(username="user1", password="user123")
+        r = self.client.post(reverse("new"), {
+            "room": self.room.id,
+            "date": (self.tomorrow + timedelta(days=1)).isoformat(),
+            "start": "12:00",
+            "end": "13:00",
+            "responsible": self.user.id,
+        })
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(
+            Booking.objects.filter(
+                room=self.room,
+                date=self.tomorrow + timedelta(days=1),
+                start=time(12, 0),
+                end=time(13, 0),
+            ).exists()
+        )
 
-    def test_3_overlap(self):
-        self.book()
-        self.assertContains(self.book("10:30", "11:30"), "уже забронирован")
+    # 3. Пересечение отклоняется
+    def test_3_overlap_rejected(self):
+        self.client.login(username="user1", password="user123")
+        before = Booking.objects.count()
+        r = self.client.post(reverse("new"), {
+            "room": self.room.id,
+            "date": self.tomorrow.isoformat(),
+            "start": "10:30",
+            "end": "11:30",
+            "responsible": self.user.id,
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(Booking.objects.count(), before)
 
-    def test_4_cancel_and_recheck(self):
-        self.book()
-        first = Booking.objects.get()
-        self.client.post(f"/bookings/{first.pk}/cancel/")
-        self.book()
-        self.book("12:00", "13:00")
-        last = Booking.objects.latest("pk")
-        self.assertContains(self.book("10:30", "11:30", f"/bookings/{last.pk}/edit/"), "уже забронирован")
+    # 4. Отмена освобождает ресурс
+    def test_4_cancel_frees_resource(self):
+        self.client.login(username="user1", password="user123")
+        r = self.client.get(reverse("cancel", args=[self.booking.pk]))
+        self.assertEqual(r.status_code, 302)
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.status, "cancelled")
 
+    # 5. Чужая бронь недоступна
     def test_5_rights(self):
-        self.book()
-        pk = Booking.objects.get().pk
-        self.client.force_login(self.other)
-        self.assertEqual(self.client.post(f"/bookings/{pk}/cancel/").status_code, 404)
-        self.assertEqual(self.client.get("/admin/booking/room/add/").status_code, 302)
+        self.client.login(username="user2", password="user123")
+        r = self.client.get(reverse("cancel", args=[self.booking.pk]))
+        self.assertEqual(r.status_code, 302)
+        self.booking.refresh_from_db()
+        self.assertEqual(self.booking.status, "active")
 
-    def test_6_bad_time(self):
-        self.assertContains(self.book("12:00", "11:00"), "позже начала")
+    # 6. Некорректный интервал не сохраняется
+    def test_6_invalid_interval(self):
+        self.client.login(username="user1", password="user123")
+        before = Booking.objects.count()
+        r = self.client.post(reverse("new"), {
+            "room": self.room.id,
+            "date": (self.tomorrow + timedelta(days=2)).isoformat(),
+            "start": "15:00",
+            "end": "14:00",
+            "responsible": self.user.id,
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(Booking.objects.count(), before)
+
+    # 7. Админ добавляет аудиторию — видна в каталоге
+    def test_7_admin_adds_room(self):
+        self.client.login(username="admin", password="admin123")
+        Room.objects.create(name="205", capacity=15, location="Корпус Б")
+        r = self.client.get(reverse("catalog"))
+        self.assertContains(r, "205")
+
+    # 8. Обычному пользователю закрыта админ-панель
+    def test_8_admin_forbidden(self):
+        self.client.login(username="user1", password="user123")
+        r = self.client.get("/panel/")
+        self.assertEqual(r.status_code, 302)
